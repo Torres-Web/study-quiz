@@ -1,0 +1,715 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>スタディ・クイズメーカー (AI・GitHub最適化版)</title>
+    
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+    
+    <!-- MathJax for LaTeX (美しい数式表示) -->
+    <script>
+        window.MathJax = {
+            tex: { inlineMath: [['$', '$'], ['\\(', '\\)']] },
+            startup: { typeset: false } // 手動でレンダリングを制御
+        };
+    </script>
+    <script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+    
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;500;700;900&display=swap');
+        body { font-family: 'Noto Sans JP', sans-serif; background-color: #f8fafc; color: #1e293b; }
+        .no-scrollbar::-webkit-scrollbar { display: none; }
+        /* トランジション用 */
+        .fade-enter { opacity: 0; transform: translateY(10px); }
+        .fade-enter-active { opacity: 1; transform: translateY(0); transition: opacity 300ms, transform 300ms; }
+    </style>
+</head>
+<body>
+
+<div id="app-root">
+    <!-- ナビゲーション -->
+    <nav class="max-w-5xl mx-auto flex justify-between items-center p-4 md:p-6" id="main-nav">
+        <div class="flex items-center gap-3 cursor-pointer group" onclick="app.navigate('home')">
+            <div class="bg-blue-600 p-2.5 rounded-2xl group-hover:scale-105 transition-transform shadow-md">
+                <i data-lucide="book-open" class="text-white w-6 h-6"></i>
+            </div>
+            <h1 class="text-2xl font-black tracking-tight text-slate-800">STUDY QUIZ</h1>
+        </div>
+        <div class="flex items-center gap-4 bg-white px-5 py-2.5 rounded-full border border-slate-200 shadow-sm">
+            <span class="text-[10px] font-black text-slate-400 uppercase tracking-wider hidden md:block">継続記録</span>
+            <span class="font-black text-orange-500 flex items-center gap-1 text-sm">
+                <i data-lucide="flame" class="w-4 h-4"></i> <span id="nav-streak">0</span>日
+            </span>
+        </div>
+    </nav>
+
+    <!-- メインコンテンツ領域 -->
+    <div id="view-container" class="max-w-5xl mx-auto p-4 md:p-6 pb-24"></div>
+</div>
+
+<script>
+    // --- アプリケーションの状態管理 ---
+    const state = {
+        view: 'home',
+        params: {},
+        db: { units: [], questions: [] },
+        userProfile: { streaks: 0, lastPlayed: null, scores: {} },
+        quizState: null // クイズ実行中の状態
+    };
+
+    // --- エスケープ処理 ---
+    const eHTML = (str) => String(str || '').replace(/[&<>"']/g, m => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;'}[m]));
+
+    // --- 数式の再レンダリング処理 ---
+    const renderMath = () => {
+        if (window.MathJax && window.MathJax.typesetPromise) {
+            window.MathJax.typesetPromise().catch(err => console.error(err));
+        }
+    };
+
+    // --- データのロードと初期化 ---
+    const initApp = () => {
+        // 1. 生徒の個人記録を読み込み
+        const savedProfile = localStorage.getItem('study_quiz_profile');
+        if (savedProfile) state.userProfile = JSON.parse(savedProfile);
+        
+        // ストリークの更新判定
+        const today = new Date().toDateString();
+        if (state.userProfile.lastPlayed !== today) {
+            const last = state.userProfile.lastPlayed ? new Date(state.userProfile.lastPlayed) : null;
+            const yesterday = new Date(); yesterday.setDate(yesterday.getDate() - 1);
+            if (last && last.toDateString() !== yesterday.toDateString()) {
+                state.userProfile.streaks = 0; // 途切れたらリセット
+            }
+        }
+        document.getElementById('nav-streak').innerText = state.userProfile.streaks;
+
+        // 2. 問題データを読み込み
+        const localDB = localStorage.getItem('study_quiz_db');
+        if (localDB) {
+            try { state.db = JSON.parse(localDB); } catch(e) { console.error("DB Parse error"); }
+        } else if (window.QUIZ_DATA) {
+            state.db = JSON.parse(JSON.stringify(window.QUIZ_DATA));
+        }
+
+        app.navigate('home');
+    };
+
+    // --- グローバルAPI ---
+    window.app = {
+        navigate: (view, params = {}) => {
+            state.view = view; state.params = params;
+            render(); window.scrollTo(0, 0);
+        },
+        saveDB: () => {
+            localStorage.setItem('study_quiz_db', JSON.stringify(state.db));
+        },
+
+        // --- 先生モード機能 ---
+        createUnit: () => {
+            const name = prompt("新しい単元の名前を入力してください\n(例: 数学IA 第1章)");
+            if (!name) return;
+            state.db.units.push({ id: 'unit_' + Date.now(), name, createdAt: Date.now() });
+            app.saveDB(); render();
+        },
+        deleteUnit: (id) => {
+            if (!confirm("この単元と含まれる問題をすべて削除しますか？")) return;
+            state.db.units = state.db.units.filter(u => u.id !== id);
+            state.db.questions = state.db.questions.filter(q => q.unitId !== id);
+            app.saveDB(); render();
+        },
+        deleteQuestion: (id) => {
+            if (!confirm("この問題を削除しますか？")) return;
+            state.db.questions = state.db.questions.filter(q => q.id !== id);
+            app.saveDB(); render();
+        },
+        
+        // ★ 新機能：AI生成JSONのパース処理
+        parseBulkJSON: (unitId) => {
+            const text = document.getElementById('bulk-input').value;
+            if (!text.trim()) return alert("テキストが入力されていません。");
+            
+            try {
+                // 配列形式のJSONをパース
+                const parsedData = JSON.parse(text);
+                if (!Array.isArray(parsedData)) throw new Error("JSONは配列 [...] の形式である必要があります。");
+                
+                let count = 0;
+                parsedData.forEach(item => {
+                    if (!item.question || !item.type) return; // 必須項目チェック
+                    
+                    const newQ = {
+                        id: 'q_' + Date.now() + Math.random().toString(36).substr(2, 9),
+                        unitId: unitId,
+                        question: item.question,
+                        type: item.type === 'self_score' ? 'self_score' : 'choice',
+                        explanation: item.explanation || ''
+                    };
+
+                    if (newQ.type === 'choice') {
+                        newQ.options = item.options || ["", "", "", ""];
+                        newQ.answer = item.answer || 1; // 1-indexed
+                    } else {
+                        newQ.correctText = item.correctText || "";
+                    }
+
+                    state.db.questions.push(newQ);
+                    count++;
+                });
+
+                app.saveDB();
+                alert(`${count}問を追加しました！`);
+                document.getElementById('bulk-input').value = ''; // 成功したらクリア
+                render();
+            } catch (e) {
+                alert("JSONの形式にエラーがあります。括弧やカンマの抜けがないか確認してください。\n\n詳細: " + e.message);
+            }
+        },
+
+        exportData: () => {
+            const dataStr = JSON.stringify(state.db, null, 2);
+            const scriptTag = `window.QUIZ_DATA = ${dataStr};`;
+            navigator.clipboard.writeText(scriptTag).then(() => {
+                alert("公開用のコードをコピーしました！\n\nGitHubで index.html を開き、一番下の「window.QUIZ_DATA = ...」の部分を上書きペーストして保存(Commit)してください。");
+            }).catch(() => {
+                prompt("コピーに失敗しました。以下のテキストを手動でコピーしてください:", scriptTag);
+            });
+        },
+
+        // --- 生徒モード機能 ---
+        startQuiz: (unitId) => {
+            let targetQs = state.db.questions.filter(q => q.unitId === unitId);
+            if (targetQs.length === 0) return alert("まだ問題がありません。");
+            // ランダムシャッフル
+            targetQs = targetQs.sort(() => Math.random() - 0.5);
+            
+            state.quizState = { 
+                unitId, 
+                questions: targetQs, 
+                currentIndex: 0, 
+                userAnswers: [], // { isCorrect: boolean, userChoice: number | null } の配列
+                answered: false, // 現在の問題を解答済み（解説表示中）か
+                currentUserChoice: null // 選択肢で選んだ番号(0-3)
+            };
+            app.navigate('quiz');
+        },
+
+        // ★ 選択肢形式の回答時（すぐには次へ行かず、解説を表示）
+        checkChoiceAnswer: (index) => {
+            if (state.quizState.answered) return; // 既に回答済みの場合は無視
+            
+            const q = state.quizState.questions[state.quizState.currentIndex];
+            const isCorrect = (index + 1) === q.answer; // answerは1から始まる
+            
+            state.quizState.answered = true;
+            state.quizState.currentUserChoice = index;
+            state.quizState.userAnswers.push({ isCorrect, userChoice: index });
+            
+            render(); // 解説UIを表示
+        },
+
+        // ★ 記述式（自己採点）の「答えを確認する」ボタン押下時
+        showSelfScoreAnswer: () => {
+            state.quizState.answered = true;
+            render(); // 解答と自己採点ボタンを表示
+        },
+
+        // ★ 記述式（自己採点）の「正解/不正解」選択時
+        submitSelfScoreAnswer: (isCorrect) => {
+            state.quizState.userAnswers.push({ isCorrect, userChoice: null });
+            app.nextQuestion();
+        },
+
+        // 次の問題へ（または結果画面へ）
+        nextQuestion: () => {
+            state.quizState.currentIndex++;
+            state.quizState.answered = false;
+            state.quizState.currentUserChoice = null;
+            
+            if (state.quizState.currentIndex >= state.quizState.questions.length) finishQuiz();
+            else render();
+        }
+    };
+
+    const finishQuiz = () => {
+        const { unitId, questions, userAnswers } = state.quizState;
+        const correctCount = userAnswers.filter(a => a.isCorrect).length;
+        const pct = Math.round((correctCount / questions.length) * 100);
+
+        // 個人記録の更新
+        const today = new Date().toDateString();
+        let streaks = state.userProfile.streaks;
+        if (state.userProfile.lastPlayed !== today) {
+            const yesterday = new Date(); yesterday.setDate(yesterday.getDate() - 1);
+            if (state.userProfile.lastPlayed === yesterday.toDateString() || !state.userProfile.lastPlayed) streaks++;
+            else streaks = 1;
+        }
+
+        const scores = { ...state.userProfile.scores };
+        if (!scores[unitId] || scores[unitId] < pct) scores[unitId] = pct;
+
+        state.userProfile = { streaks, lastPlayed: today, scores };
+        localStorage.setItem('study_quiz_profile', JSON.stringify(state.userProfile));
+        document.getElementById('nav-streak').innerText = streaks;
+
+        app.navigate('result');
+    };
+
+    // --- 画面レンダリング ---
+    const render = () => {
+        const c = document.getElementById('view-container');
+        let html = '';
+        if (state.view === 'home') html = viewHome();
+        else if (state.view === 'teacher') html = viewTeacher();
+        else if (state.view === 'edit') html = viewEdit();
+        else if (state.view === 'student') html = viewStudent();
+        else if (state.view === 'quiz') html = viewQuiz();
+        else if (state.view === 'result') html = viewResult();
+
+        c.innerHTML = html;
+        lucide.createIcons();
+        renderMath();
+    };
+
+    // --- HTMLテンプレート群 ---
+    const viewHome = () => `
+        <div class="text-center py-12 animate-in fade-in zoom-in-95 duration-500">
+            <div class="mb-6 inline-flex items-center gap-2 bg-blue-50 text-blue-700 px-4 py-2 rounded-full font-bold text-sm border border-blue-200">
+                <i data-lucide="sparkles" class="w-4 h-4"></i> AI連携・GitHub運用対応
+            </div>
+            <h2 class="text-4xl md:text-5xl font-black mb-6 text-slate-800 leading-tight">
+                超高速・AI問題作成<br><span class="text-transparent bg-clip-text bg-gradient-to-r from-blue-600 to-emerald-500">スタディ・クイズメーカー</span>
+            </h2>
+            <p class="text-slate-500 mb-12 font-medium max-w-lg mx-auto">AI(Gemini等)に画像を読み込ませてJSONを出力。コピペするだけで記述式も選択式も混在したデジタル問題集が完成します。</p>
+            <div class="grid md:grid-cols-2 gap-6 max-w-2xl mx-auto">
+                <button onclick="app.navigate('teacher')" class="bg-white p-10 rounded-3xl shadow-sm border border-slate-200 hover:border-blue-500 hover:shadow-md group transition-all text-center">
+                    <div class="w-20 h-20 bg-blue-50 text-blue-600 rounded-full flex items-center justify-center mx-auto mb-6 group-hover:scale-110 transition-transform">
+                        <i data-lucide="settings" class="w-10 h-10"></i>
+                    </div>
+                    <h3 class="text-2xl font-bold mb-2">先生モード</h3>
+                    <p class="text-sm text-slate-500">AI出力データの登録・公開</p>
+                </button>
+                <button onclick="app.navigate('student')" class="bg-white p-10 rounded-3xl shadow-sm border border-slate-200 hover:border-emerald-500 hover:shadow-md group transition-all text-center">
+                    <div class="w-20 h-20 bg-emerald-50 text-emerald-600 rounded-full flex items-center justify-center mx-auto mb-6 group-hover:scale-110 transition-transform">
+                        <i data-lucide="graduation-cap" class="w-10 h-10"></i>
+                    </div>
+                    <h3 class="text-2xl font-bold mb-2">生徒モード</h3>
+                    <p class="text-sm text-slate-500">自己採点＆解説で確実に定着</p>
+                </button>
+            </div>
+        </div>
+    `;
+
+    const viewTeacher = () => `
+        <div class="animate-in fade-in">
+            <div class="flex flex-col md:flex-row justify-between items-start md:items-center mb-8 gap-4">
+                <h2 class="text-2xl font-black flex items-center gap-2"><i data-lucide="folder-kanban" class="text-blue-600"></i> 単元管理・公開設定</h2>
+                <div class="flex gap-2 w-full md:w-auto">
+                    <button onclick="app.createUnit()" class="flex-1 md:flex-none bg-blue-600 text-white px-5 py-2.5 rounded-xl font-bold flex items-center justify-center gap-2 shadow-sm hover:bg-blue-700">
+                        <i data-lucide="plus"></i> 新規単元
+                    </button>
+                    <button onclick="app.exportData()" class="flex-1 md:flex-none bg-emerald-600 text-white px-5 py-2.5 rounded-xl font-bold flex items-center justify-center gap-2 shadow-sm hover:bg-emerald-700">
+                        <i data-lucide="github"></i> 公開用コード出力
+                    </button>
+                </div>
+            </div>
+            
+            <div class="bg-blue-50 border border-blue-200 p-4 rounded-xl mb-8 flex items-start gap-3">
+                <i data-lucide="info" class="text-blue-600 shrink-0 mt-0.5"></i>
+                <div class="text-sm text-blue-800">
+                    <p class="font-bold mb-1">【公開の手順 (GitHub最適化)】</p>
+                    <p>重い画像は使わず、AIでテキスト化して登録することで動作を最速に保ちます。問題を作成したら「公開用コード出力」を押し、コピーしたコードをGitHubの <code>index.html</code> の下部に上書き保存してください。</p>
+                </div>
+            </div>
+
+            <div class="grid md:grid-cols-2 lg:grid-cols-3 gap-6">
+                ${state.db.units.map(u => `
+                    <div class="bg-white p-6 rounded-3xl shadow-sm border border-slate-200 flex flex-col justify-between">
+                        <div>
+                            <div class="flex justify-between items-start mb-4">
+                                <span class="text-xs font-black text-slate-500 bg-slate-100 px-3 py-1.5 rounded-full">問題数: ${state.db.questions.filter(q=>q.unitId===u.id).length}問</span>
+                                <button onclick="app.deleteUnit('${u.id}')" class="text-slate-300 hover:text-red-500 bg-slate-50 p-1.5 rounded-lg"><i data-lucide="trash-2" class="w-5 h-5"></i></button>
+                            </div>
+                            <h3 class="text-xl font-bold mb-6">${eHTML(u.name)}</h3>
+                        </div>
+                        <button onclick="app.navigate('edit', {id: '${u.id}'})" class="w-full bg-slate-50 text-blue-600 hover:bg-blue-50 hover:border-blue-200 border border-slate-200 py-3 rounded-xl font-bold flex justify-center items-center gap-2 transition-colors">
+                            <i data-lucide="edit-3" class="w-5 h-5"></i> AI出力データを追加 / 編集
+                        </button>
+                    </div>
+                `).join('')}
+                ${state.db.units.length === 0 ? '<div class="col-span-full text-center py-12 text-slate-400 border-2 border-dashed border-slate-200 rounded-3xl font-bold bg-white">右上の「新規単元」から開始してください</div>' : ''}
+            </div>
+        </div>
+    `;
+
+    const viewEdit = () => {
+        const u = state.db.units.find(u => u.id === state.params.id);
+        const qs = state.db.questions.filter(q => q.unitId === u.id);
+        return `
+        <div class="animate-in fade-in">
+            <button onclick="app.navigate('teacher')" class="text-slate-500 font-bold mb-6 flex items-center gap-2 hover:text-slate-800"><i data-lucide="arrow-left" class="w-4 h-4"></i> 単元一覧へ戻る</button>
+            <h2 class="text-3xl font-black mb-8 border-b border-slate-200 pb-4">${eHTML(u.name)} の問題編集</h2>
+            
+            <div class="grid lg:grid-cols-2 gap-8">
+                <!-- AI連携バルクインポートフォーム -->
+                <div class="bg-white p-6 rounded-3xl border border-blue-200 shadow-sm sticky top-6 h-fit">
+                    <h3 class="font-bold text-blue-800 mb-2 flex items-center gap-2 text-lg"><i data-lucide="bot" class="w-6 h-6"></i> AI出力JSON 一括インポート</h3>
+                    <p class="text-sm text-slate-600 mb-4 font-medium leading-relaxed">
+                        ChatGPT等に画像を投げ、「以下のJSON配列フォーマットに変換して」と指示し、出力結果をそのまま貼り付けてください。
+                    </p>
+                    <div class="bg-slate-800 text-emerald-400 p-4 rounded-xl text-xs font-mono mb-4 leading-relaxed overflow-x-auto h-48 overflow-y-auto">
+// AIへの指示用フォーマット例
+[
+  {
+    "question": "数式は $x^2$ のように囲む",
+    "type": "choice",
+    "options": ["選択肢1", "選択肢2", "選択肢3", "選択肢4"],
+    "answer": 1,
+    "explanation": "解説文"
+  },
+  {
+    "question": "記述式の場合",
+    "type": "self_score",
+    "correctText": "正解テキスト",
+    "explanation": "解説文"
+  }
+]
+                    </div>
+                    <textarea id="bulk-input" class="w-full h-40 p-4 border border-slate-300 rounded-xl text-sm mb-4 font-mono focus:ring-2 focus:ring-blue-500 outline-none leading-relaxed" placeholder="[ { ... }, { ... } ] を貼り付け..."></textarea>
+                    <button onclick="app.parseBulkJSON('${u.id}')" class="w-full bg-blue-600 text-white font-bold py-3.5 rounded-xl shadow-md hover:bg-blue-700 transition-colors flex justify-center items-center gap-2">
+                        <i data-lucide="download" class="w-5 h-5"></i> データをパースして登録
+                    </button>
+                </div>
+
+                <!-- 問題一覧 -->
+                <div class="space-y-4">
+                    <h3 class="font-bold text-lg mb-4 flex items-center justify-between">
+                        登録済み問題
+                        <span class="bg-slate-100 text-slate-600 px-3 py-1 rounded-full text-sm">${qs.length}問</span>
+                    </h3>
+                    ${qs.map((q, i) => `
+                        <div class="bg-white p-5 md:p-6 rounded-2xl border border-slate-200 relative group shadow-sm hover:shadow-md transition-shadow">
+                            <button onclick="app.deleteQuestion('${q.id}')" class="absolute top-4 right-4 text-slate-300 hover:text-red-500 bg-slate-50 p-2 rounded-lg opacity-0 group-hover:opacity-100 transition-opacity"><i data-lucide="trash-2" class="w-5 h-5"></i></button>
+                            
+                            <div class="flex items-center gap-2 mb-4">
+                                <span class="text-xs font-black text-white bg-slate-800 px-2 py-1 rounded">Q ${i+1}</span>
+                                <span class="text-[10px] font-black ${q.type === 'choice' ? 'text-blue-600 bg-blue-50 border border-blue-200' : 'text-purple-600 bg-purple-50 border border-purple-200'} px-2 py-1 rounded-full uppercase">
+                                    ${q.type === 'choice' ? '4択問題' : '記述式 (自己採点)'}
+                                </span>
+                            </div>
+                            
+                            <div class="font-bold text-slate-800 mb-5 text-lg whitespace-pre-wrap leading-relaxed">${eHTML(q.question)}</div>
+                            
+                            ${q.type === 'choice' ? `
+                                <div class="grid grid-cols-2 gap-2 mb-4">
+                                    ${(q.options || []).map((o, oi) => `
+                                        <div class="p-2.5 rounded-xl text-sm border ${q.answer === (oi+1) ? 'bg-emerald-50 border-emerald-300 font-bold text-emerald-800' : 'bg-slate-50 border-slate-200 text-slate-500'} flex items-start gap-2">
+                                            <span class="shrink-0 w-5 h-5 flex items-center justify-center rounded-full text-[10px] font-black ${q.answer === (oi+1) ? 'bg-emerald-500 text-white' : 'bg-slate-200 text-slate-400'}">${oi+1}</span>
+                                            <span class="pt-0.5">${eHTML(o)}</span>
+                                        </div>
+                                    `).join('')}
+                                </div>
+                            ` : `
+                                <div class="mb-4 p-3 border border-purple-100 bg-purple-50 rounded-xl">
+                                    <span class="text-xs font-bold text-purple-600 block mb-1">正解テキスト</span>
+                                    <div class="font-bold text-slate-700">${eHTML(q.correctText)}</div>
+                                </div>
+                            `}
+                            
+                            ${q.explanation ? `<div class="p-4 bg-slate-50 rounded-xl text-sm text-slate-600 border border-slate-100"><span class="font-black mb-2 block text-slate-400 flex items-center gap-1"><i data-lucide="lightbulb" class="w-4 h-4"></i> 解説</span><div class="leading-relaxed whitespace-pre-wrap">${eHTML(q.explanation)}</div></div>` : ''}
+                        </div>
+                    `).join('')}
+                    ${qs.length === 0 ? '<div class="text-center py-16 text-slate-400 border-2 border-dashed border-slate-200 rounded-3xl font-bold bg-white">左のフォームからAI生成データを貼り付けてください</div>' : ''}
+                </div>
+            </div>
+        </div>
+        `;
+    };
+
+    const viewStudent = () => `
+        <div class="animate-in fade-in">
+            <h2 class="text-3xl font-black mb-8 flex items-center gap-2"><i data-lucide="graduation-cap" class="text-emerald-500"></i> 学習コース</h2>
+            <div class="grid md:grid-cols-2 lg:grid-cols-3 gap-6">
+                ${state.db.units.map(u => {
+                    const score = state.userProfile.scores[u.id] || 0;
+                    const qCount = state.db.questions.filter(q=>q.unitId===u.id).length;
+                    return `
+                    <div class="bg-white rounded-[2rem] shadow-sm border border-slate-200 overflow-hidden flex flex-col hover:shadow-lg transition-all group">
+                        <div class="p-6 flex-1">
+                            <div class="flex justify-between items-start mb-4">
+                                <span class="bg-slate-100 text-slate-500 text-xs font-black px-3 py-1.5 rounded-full">全 ${qCount} 問</span>
+                                ${score === 100 ? '<span class="bg-yellow-100 text-yellow-600 text-[10px] font-black px-2 py-1 rounded border border-yellow-200 flex items-center gap-1"><i data-lucide="crown" class="w-3 h-3"></i> マスター</span>' : ''}
+                            </div>
+                            <h3 class="text-xl font-bold mb-6 group-hover:text-emerald-600 transition-colors">${eHTML(u.name)}</h3>
+                            
+                            <div class="mb-2 flex justify-between items-end">
+                                <span class="text-xs font-bold text-slate-400">最高スコア</span>
+                                <span class="font-black ${score >= 80 ? 'text-emerald-500' : 'text-slate-600'} text-xl">${score}%</span>
+                            </div>
+                            <div class="w-full bg-slate-100 h-2.5 rounded-full mb-2 overflow-hidden">
+                                <div class="bg-emerald-500 h-full rounded-full transition-all" style="width: ${score}%"></div>
+                            </div>
+                        </div>
+                        <div class="px-6 pb-6 mt-auto">
+                            <button onclick="app.startQuiz('${u.id}')" ${qCount === 0 ? 'disabled' : ''} class="w-full ${qCount === 0 ? 'bg-slate-200 text-slate-400' : 'bg-slate-900 text-white hover:bg-emerald-600'} py-4 rounded-2xl font-bold flex items-center justify-center gap-2 transition-colors shadow-sm">
+                                <i data-lucide="play" class="w-5 h-5 fill-current"></i> ${qCount === 0 ? '準備中' : '学習スタート'}
+                            </button>
+                        </div>
+                    </div>
+                `}).join('')}
+                ${state.db.units.length === 0 ? '<div class="col-span-full text-center py-20 text-slate-400 font-bold bg-white rounded-3xl border border-slate-100">先生が問題を公開するのをお待ちください</div>' : ''}
+            </div>
+        </div>
+    `;
+
+    const viewQuiz = () => {
+        const { questions, currentIndex, answered, currentUserChoice } = state.quizState;
+        const q = questions[currentIndex];
+        const isChoice = q.type === 'choice';
+        
+        let contentHtml = '';
+
+        if (isChoice) {
+            // 選択肢形式のUI
+            contentHtml = `
+                <div class="grid gap-4 mb-8">
+                    ${q.options.map((o, i) => {
+                        let btnClass = "bg-white border-slate-200 text-slate-700 hover:border-blue-500 hover:bg-blue-50";
+                        let iconHtml = `<span class="shrink-0 w-8 h-8 flex items-center justify-center rounded-full text-sm font-black bg-slate-100 text-slate-500 group-hover:bg-blue-200 group-hover:text-blue-700 transition-colors">${i+1}</span>`;
+                        
+                        if (answered) {
+                            const isCorrectAns = (i + 1) === q.answer;
+                            const isSelected = i === currentUserChoice;
+                            
+                            if (isCorrectAns) {
+                                btnClass = "bg-emerald-50 border-emerald-500 text-emerald-800 ring-2 ring-emerald-500/20";
+                                iconHtml = `<i data-lucide="check-circle-2" class="w-8 h-8 text-emerald-500 shrink-0"></i>`;
+                            } else if (isSelected) {
+                                btnClass = "bg-red-50 border-red-300 text-red-700 opacity-80";
+                                iconHtml = `<i data-lucide="x-circle" class="w-8 h-8 text-red-500 shrink-0"></i>`;
+                            } else {
+                                btnClass = "bg-slate-50 border-slate-200 text-slate-400 opacity-50";
+                            }
+                        }
+
+                        return `
+                        <button 
+                            ${answered ? 'disabled' : `onclick="app.checkChoiceAnswer(${i})"`}
+                            class="w-full text-left p-5 rounded-2xl border-2 font-bold text-lg transition-all flex items-center gap-4 group ${btnClass}">
+                            ${iconHtml}
+                            <span class="pt-0.5 leading-relaxed">${eHTML(o)}</span>
+                        </button>
+                        `;
+                    }).join('')}
+                </div>
+            `;
+        } else {
+            // 記述式・自己採点形式のUI
+            if (!answered) {
+                contentHtml = `
+                    <div class="bg-purple-50/50 border border-purple-100 p-8 rounded-3xl text-center mb-8">
+                        <i data-lucide="pen-tool" class="w-12 h-12 text-purple-300 mx-auto mb-4"></i>
+                        <p class="text-slate-600 font-bold mb-6">ノートに解くか、頭の中で答えを出してから<br>下のボタンを押してください。</p>
+                        <button onclick="app.showSelfScoreAnswer()" class="bg-purple-600 text-white px-8 py-4 rounded-full font-black text-lg hover:bg-purple-700 transition-colors shadow-md flex items-center gap-2 mx-auto">
+                            <i data-lucide="eye"></i> 答えを確認する
+                        </button>
+                    </div>
+                `;
+            } else {
+                contentHtml = `
+                    <div class="bg-white border-2 border-purple-200 p-6 md:p-8 rounded-3xl mb-8 animate-in fade-in slide-in-from-bottom-4 shadow-sm">
+                        <span class="text-sm font-black text-purple-600 block mb-2 tracking-widest uppercase">正解</span>
+                        <div class="text-2xl font-bold text-slate-800 mb-6 pb-6 border-b border-purple-100">${eHTML(q.correctText)}</div>
+                        
+                        <div class="text-center pt-2">
+                            <p class="font-bold text-slate-500 mb-4">あなたの解答は合っていましたか？</p>
+                            <div class="grid grid-cols-2 gap-4">
+                                <button onclick="app.submitSelfScoreAnswer(true)" class="bg-emerald-100 hover:bg-emerald-500 hover:text-white text-emerald-700 border border-emerald-200 p-4 rounded-2xl font-bold text-lg transition-all flex flex-col items-center gap-2 group">
+                                    <i data-lucide="check-circle" class="w-8 h-8 group-hover:scale-110 transition-transform"></i>
+                                    完璧に分かった！
+                                </button>
+                                <button onclick="app.submitSelfScoreAnswer(false)" class="bg-red-50 hover:bg-red-500 hover:text-white text-red-600 border border-red-200 p-4 rounded-2xl font-bold text-lg transition-all flex flex-col items-center gap-2 group">
+                                    <i data-lucide="x-circle" class="w-8 h-8 group-hover:scale-110 transition-transform"></i>
+                                    間違えた・忘れた
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                `;
+            }
+        }
+
+        // 解答済みの時のみ解説と次へボタンを表示 (choiceの場合) または self_scoreの解説表示
+        const explanationHtml = (answered && q.explanation) ? `
+            <div class="bg-blue-50 border border-blue-100 p-6 rounded-3xl mb-8 animate-in fade-in">
+                <span class="text-sm font-black text-blue-800 block mb-3 flex items-center gap-2"><i data-lucide="lightbulb" class="w-5 h-5"></i> 解説</span>
+                <div class="text-slate-700 font-medium leading-relaxed whitespace-pre-wrap">${eHTML(q.explanation)}</div>
+            </div>
+        ` : '';
+
+        const nextBtnHtml = (answered && isChoice) ? `
+            <button onclick="app.nextQuestion()" class="w-full bg-slate-900 text-white py-4.5 rounded-2xl font-bold text-xl hover:bg-black transition-colors shadow-lg flex items-center justify-center gap-2 animate-in fade-in slide-in-from-bottom-2">
+                次の問題へ <i data-lucide="arrow-right" class="w-5 h-5"></i>
+            </button>
+        ` : '';
+
+        return `
+        <div class="max-w-2xl mx-auto mt-4">
+            <div class="mb-8 flex justify-between items-center bg-white p-4 rounded-2xl shadow-sm border border-slate-100">
+                <div class="flex-1 mr-6">
+                    <div class="flex justify-between text-xs font-black text-slate-400 mb-2 uppercase tracking-wider">
+                        <span>Progress</span>
+                        <span>${currentIndex+1} / ${questions.length}</span>
+                    </div>
+                    <div class="w-full bg-slate-100 h-2.5 rounded-full overflow-hidden">
+                        <div class="bg-blue-600 h-full rounded-full transition-all duration-500" style="width: ${(currentIndex / questions.length) * 100}%"></div>
+                    </div>
+                </div>
+                <div class="font-black text-slate-800 text-xl bg-slate-50 px-4 py-2 rounded-xl">Q${currentIndex+1}</div>
+            </div>
+            
+            <div class="bg-white p-8 md:p-10 rounded-[2.5rem] shadow-sm border border-slate-200 mb-8">
+                <div class="flex items-center gap-2 mb-6">
+                    <span class="text-[10px] font-black ${isChoice ? 'text-blue-500 bg-blue-50 border border-blue-100' : 'text-purple-500 bg-purple-50 border border-purple-100'} px-3 py-1 rounded-full uppercase tracking-wider">
+                        ${isChoice ? '選択問題' : '記述問題'}
+                    </span>
+                </div>
+                <div class="text-2xl font-bold mb-10 whitespace-pre-wrap leading-relaxed text-slate-800">${eHTML(q.question)}</div>
+                ${contentHtml}
+            </div>
+            
+            ${explanationHtml}
+            ${nextBtnHtml}
+            
+            <div class="text-center mt-8">
+                 <button onclick="app.navigate('student')" class="text-sm font-bold text-slate-400 hover:text-slate-600 bg-white px-6 py-2.5 rounded-full shadow-sm border border-slate-200 hover:bg-slate-50 transition-colors">学習を中断して戻る</button>
+            </div>
+        </div>
+        `;
+    };
+
+    const viewResult = () => {
+        const { questions, userAnswers } = state.quizState;
+        const correctCount = userAnswers.filter(a => a.isCorrect).length;
+        const pct = Math.round((correctCount / questions.length) * 100);
+        
+        return `
+        <div class="max-w-3xl mx-auto text-center py-8 animate-in zoom-in-95">
+            <div class="bg-white p-12 md:p-16 rounded-[3.5rem] border border-slate-100 shadow-sm mb-10 relative overflow-hidden">
+                <div class="absolute top-0 left-0 w-full h-3 bg-gradient-to-r from-emerald-400 to-blue-500"></div>
+                <i data-lucide="award" class="w-24 h-24 mx-auto mb-6 ${pct >= 80 ? 'text-yellow-400' : 'text-slate-300'}"></i>
+                <h2 class="text-4xl font-black mb-4 text-slate-800">学習コンプリート！</h2>
+                
+                <div class="flex justify-center items-baseline gap-2 mb-8">
+                    <span class="text-7xl font-black text-slate-800">${correctCount}</span>
+                    <span class="text-3xl font-bold text-slate-400">/ ${questions.length}</span>
+                </div>
+                <div class="inline-flex items-center gap-2 bg-slate-50 text-slate-600 px-6 py-2 rounded-full font-black text-lg mb-10 border border-slate-200">
+                    正答率 <span class="${pct >= 80 ? 'text-emerald-500' : 'text-blue-500'}">${pct}%</span>
+                </div>
+                <br>
+                <button onclick="app.navigate('student')" class="bg-slate-900 text-white px-10 py-4.5 rounded-2xl font-bold text-lg hover:bg-black transition-colors shadow-lg">コース一覧へ戻る</button>
+            </div>
+            
+            <div class="text-left space-y-6">
+                <h3 class="text-2xl font-black flex items-center gap-2 mb-6 ml-2 text-slate-800"><i data-lucide="book-open-check" class="text-blue-500"></i> 学習の振り返り</h3>
+                ${questions.map((q, i) => {
+                    const ansData = userAnswers[i];
+                    const isCorrect = ansData.isCorrect;
+                    const isChoice = q.type === 'choice';
+                    
+                    return `
+                    <div class="bg-white p-6 md:p-8 rounded-3xl border-2 ${isCorrect ? 'border-emerald-100 shadow-sm' : 'border-red-200 bg-red-50/30'}">
+                        <div class="flex items-start gap-4 md:gap-6">
+                            <div class="shrink-0 mt-1">
+                                ${isCorrect ? '<i data-lucide="check-circle" class="w-10 h-10 text-emerald-500"></i>' : '<i data-lucide="x-circle" class="w-10 h-10 text-red-500"></i>'}
+                            </div>
+                            <div class="flex-1 min-w-0">
+                                <div class="flex items-center gap-2 mb-3">
+                                    <span class="text-xs font-black text-slate-500 bg-slate-100 px-2 py-1 rounded">Q${i+1}</span>
+                                    <span class="text-[10px] font-black text-slate-400 border border-slate-200 px-2 py-0.5 rounded-full">${isChoice ? '選択' : '記述'}</span>
+                                </div>
+                                <div class="font-bold text-lg mb-6 whitespace-pre-wrap leading-relaxed text-slate-800">${eHTML(q.question)}</div>
+                                
+                                ${isChoice ? `
+                                    <div class="grid md:grid-cols-2 gap-4 text-sm mb-6">
+                                        <div class="p-4 rounded-2xl border ${isCorrect ? 'bg-slate-50 border-slate-100' : 'bg-white border-red-100'}">
+                                            <span class="text-xs font-black text-slate-400 block mb-2">あなたの解答</span>
+                                            <div class="font-bold ${isCorrect ? 'text-slate-700' : 'text-red-600'} text-base">${eHTML(q.options[ansData.userChoice])}</div>
+                                        </div>
+                                        <div class="p-4 rounded-2xl bg-emerald-50 border border-emerald-200">
+                                            <span class="text-xs font-black text-emerald-600 block mb-2">正解</span>
+                                            <div class="font-bold text-emerald-800 text-base">${eHTML(q.options[q.answer - 1])}</div>
+                                        </div>
+                                    </div>
+                                ` : `
+                                    <div class="mb-6 p-4 rounded-2xl bg-purple-50 border border-purple-200">
+                                        <span class="text-xs font-black text-purple-600 block mb-2">正解テキスト</span>
+                                        <div class="font-bold text-purple-900 text-base">${eHTML(q.correctText)}</div>
+                                        ${!isCorrect ? '<div class="mt-3 text-xs font-bold text-red-500 bg-red-50 px-2 py-1 rounded inline-block">自己採点: 不正解として記録</div>' : ''}
+                                    </div>
+                                `}
+
+                                ${q.explanation ? `
+                                    <div class="p-5 bg-slate-50 rounded-2xl border border-slate-200">
+                                        <span class="text-sm font-black text-slate-500 block mb-2 flex items-center gap-1"><i data-lucide="lightbulb" class="w-4 h-4"></i> 解説</span>
+                                        <div class="whitespace-pre-wrap text-slate-700 leading-relaxed font-medium">${eHTML(q.explanation)}</div>
+                                    </div>
+                                ` : ''}
+                            </div>
+                        </div>
+                    </div>
+                `}).join('')}
+            </div>
+        </div>
+        `;
+    };
+
+    // アプリの起動
+    window.addEventListener('DOMContentLoaded', initApp);
+
+</script>
+
+<!-- ★★★ 先生が公開用コードを貼り付ける場所（GitHubでここを上書きします） ★★★ -->
+<script>
+window.QUIZ_DATA = {
+  "units": [
+    {
+      "id": "demo_unit_json",
+      "name": "数学I・A 基礎テスト (AI生成デモ)",
+      "createdAt": 1700000000000
+    }
+  ],
+  "questions": [
+    {
+      "id": "demo_q_1",
+      "unitId": "demo_unit_json",
+      "question": "次の式を展開せよ。\n$(x+3)(x-2)$",
+      "type": "choice",
+      "options": [
+        "$x^2 - x - 6$",
+        "$x^2 + x - 6$",
+        "$x^2 - 6$",
+        "$x^2 + 5x - 6$"
+      ],
+      "answer": 2,
+      "explanation": "公式 $(x+a)(x+b) = x^2 + (a+b)x + ab$ を利用します。\n$3 + (-2) = 1$, $3 \\times (-2) = -6$ となります。"
+    },
+    {
+      "id": "demo_q_2",
+      "unitId": "demo_unit_json",
+      "question": "解の公式を用いて、二次方程式 $x^2 - 3x + 1 = 0$ を解け。\n※ノートに計算してから答え合わせをしてください。",
+      "type": "self_score",
+      "correctText": "$x = \\frac{3 \\pm \\sqrt{5}}{2}$",
+      "explanation": "解の公式 $x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}$ に $a=1, b=-3, c=1$ を代入します。\n$x = \\frac{-(-3) \\pm \\sqrt{(-3)^2 - 4 \\cdot 1 \\cdot 1}}{2 \\cdot 1} = \\frac{3 \\pm \\sqrt{9-4}}{2} = \\frac{3 \\pm \\sqrt{5}}{2}$"
+    }
+  ]
+};
+</script>
+
+</body>
+</html>
